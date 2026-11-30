@@ -1,0 +1,96 @@
+// Natural, organic multi-octave water surface normals for M_Water (Raster & Hardware Ray Tracing).
+// Preserves V3DSampleWaterSlope and V3DWaterSurfaceNormalQuality signatures for zero-graph-edit drop-in.
+#ifndef V3D_WATER_SURFACE_HLSL
+#define V3D_WATER_SURFACE_HLSL
+
+float2 V3DSampleWaterSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 UV)
+{
+    return Texture2DSample(WaveTexture, WaveSampler, UV).rg - 0.5f;
+}
+
+float2 V3DRotateSlope(float2 Slope, float CosA, float SinA)
+{
+    return float2(Slope.x * CosA + Slope.y * SinA, -Slope.x * SinA + Slope.y * CosA);
+}
+
+float2 V3DRotateUV(float2 UV, float CosA, float SinA)
+{
+    return float2(UV.x * CosA - UV.y * SinA, UV.x * SinA + UV.y * CosA);
+}
+
+float3 V3DWaterSurfaceNormalQuality(Texture2D WaveTexture, SamplerState WaveSampler,
+    float2 Position, float Time, float Speed, float NearScale, float FarScale,
+    float NearStrength, float FarStrength, float ViewDepth, float BlendStart, float BlendLength,
+    float QualityLevel)
+{
+    const float safeNearScale = max(abs(NearScale), 100.0f);
+    const float safeFarScale = max(abs(FarScale), 100.0f);
+    const float2 nearUV = Position / safeNearScale;
+    const float2 farUV = Position / safeFarScale;
+    const float t = Time * clamp(Speed, -4.0f, 4.0f);
+    const float safeDepth = max(ViewDepth, 0.0f);
+
+    // 1. Primary organic wind-wave pair with irrational scale & non-orthogonal rotation (37 deg)
+    //    plus gentle domain warping so waves roll naturally without visible tiling or sine-wave stripes.
+    const float2 w0 = V3DSampleWaterSlope(WaveTexture, WaveSampler, nearUV * 0.92f + t * float2(0.036f, 0.019f));
+
+    // Domain-warp layer 2 slightly using w0 so crests bend organically like real liquid.
+    const float2 uv1 = V3DRotateUV(nearUV + w0 * 0.07f, 0.7986f, 0.6018f) * 1.37f;
+    float2 w1 = V3DSampleWaterSlope(WaveTexture, WaveSampler, uv1 + t * float2(-0.028f, 0.034f));
+    w1 = V3DRotateSlope(w1, 0.7986f, 0.6018f);
+
+    float2 nearSlope = (w0 * 0.58f + w1 * 0.46f);
+
+    // 2. Medium+ (QualityLevel >= 1): broad counter-drifting ocean swell breaks repetition.
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 uvSwell = V3DRotateUV(nearUV, 0.4848f, -0.8746f) * 0.49f;
+        float2 swell = V3DSampleWaterSlope(WaveTexture, WaveSampler, uvSwell + t * float2(0.014f, -0.021f));
+        swell = V3DRotateSlope(swell, 0.4848f, -0.8746f);
+        nearSlope = nearSlope * 0.76f + swell * 0.44f;
+    }
+
+    // 3. High+ (QualityLevel >= 2): medium wind chop with smooth distance fade (no horizon shimmer).
+    [branch] if (QualityLevel >= 1.5f)
+    {
+        const float2 uvChop = V3DRotateUV(nearUV + w1 * 0.04f, -0.3420f, 0.9397f) * 2.13f;
+        float2 chop = V3DSampleWaterSlope(WaveTexture, WaveSampler, uvChop + t * float2(-0.058f, -0.041f));
+        chop = V3DRotateSlope(chop, -0.3420f, 0.9397f);
+        const float chopFade = 1.0f - saturate(safeDepth / 3600.0f);
+        nearSlope += chop * (0.15f * chopFade * chopFade);
+    }
+
+    // 4. Epic (QualityLevel >= 3): fine close-up capillary micro-ripples for crisp sun glints.
+    [branch] if (QualityLevel >= 2.5f)
+    {
+        const float2 uvMicro = V3DRotateUV(nearUV, 0.9272f, -0.3746f) * 3.85f;
+        float2 micro = V3DSampleWaterSlope(WaveTexture, WaveSampler, uvMicro + t * float2(0.092f, -0.074f));
+        micro = V3DRotateSlope(micro, 0.9272f, -0.3746f);
+        const float microFade = 1.0f - saturate(safeDepth / 1500.0f);
+        nearSlope += micro * (0.08f * microFade * microFade);
+    }
+
+    // 5. Distant ocean swells: dual rotated layers prevent static horizon bands and aliasing.
+    float2 farSlope = V3DSampleWaterSlope(WaveTexture, WaveSampler, farUV * 0.95f + t * float2(0.013f, -0.009f));
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 farUV2 = V3DRotateUV(farUV, 0.6428f, 0.7660f) * 1.43f;
+        float2 farB = V3DSampleWaterSlope(WaveTexture, WaveSampler, farUV2 + t * float2(-0.011f, 0.012f));
+        farB = V3DRotateSlope(farB, 0.6428f, 0.7660f);
+        farSlope = farSlope * 0.58f + farB * 0.48f;
+    }
+
+    float blend = saturate((safeDepth - max(BlendStart, 0.0f)) / max(BlendLength, 100.0f));
+    blend = blend * blend * (3.0f - 2.0f * blend);
+
+    float2 slope = lerp(
+        nearSlope * (1.12f * clamp(NearStrength, 0.0f, 1.5f)),
+        farSlope * (1.05f * clamp(FarStrength, 0.0f, 1.5f)),
+        blend);
+
+    if (!all(isfinite(slope))) return float3(0.0f, 0.0f, 1.0f);
+    slope = clamp(slope, -0.34f, 0.34f);
+    return float3(slope.x, slope.y, 1.0f) * rsqrt(1.0f + dot(slope, slope));
+}
+
+#endif
